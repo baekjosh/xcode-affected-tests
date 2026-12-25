@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "xcode-affected-tests"
+version = "0.1.0"
+description = "Zero-dependency, zero-build class-level selective test runner for Xcode 16, SwiftPM, XCTest, Swift Testing, and XCUITest."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Joshua Baek" }]
+keywords = [
+    "xcode",
+    "swift",
+    "swiftpm",
+    "xctest",
+    "swift-testing",
+    "xcuitest",
+    "selective-testing",
+    "ci",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.scripts]
+xcode-affected-tests = "xcode_affected_tests.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/xcode_affected_tests"]
