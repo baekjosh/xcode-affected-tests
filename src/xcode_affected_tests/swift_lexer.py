@@ -25,28 +25,32 @@ SIMPLE_SWIFT_ESCAPES = {
 }
 _SWIFT_ESCAPE_PATTERNS: dict[int, re.Pattern[str]] = {}
 
-CODE_EVENT = re.compile(r'//|/\*|#*"(?:"")?')
-INTERPOLATION_EVENT = re.compile(r'//|/\*|#*"(?:"")?|[()]')
+CODE_EVENT = re.compile(r'/(?:/|\*)?|"(?:"")?|#+(?:"(?:"")?|/)')
+INTERPOLATION_EVENT = re.compile(r'/(?:/|\*)?|"(?:"")?|#+(?:"(?:"")?|/)|[()]')
 COMMENT_EVENT = re.compile(r"/\*|\*/")
 STRING_EVENT_PATTERNS: dict[tuple[int, bool], re.Pattern[str]] = {}
 
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 DECLARATION = re.compile(
     r"[{}]"
+    r"|#(if|elseif|elif|else|endif)\b"
     r"|@(?:Testing\.)?(Suite|Test)\b"
-    r"|\b(class|struct|enum|protocol|actor|extension|typealias|func|var|let)\b"
+    r"|\b(class|struct|enum|protocol|actor|extension|typealias|func|var|let|macro)\b"
 )
-DECLARED_NAME = re.compile(r"\s+`?([A-Za-z_][A-Za-z0-9_]*)`?")
+DECLARED_NAME = re.compile(r"\s+(?:`([^`\n]+)`|([A-Za-z_][A-Za-z0-9_]*))")
 EXTENDED_NAME = re.compile(r"\s+([A-Za-z_][A-Za-z0-9_.]*)")
 CLASS_TAIL = re.compile(r"\s*(?:<[^{]*?>)?\s*:\s*([^{]*)")
 GENERIC_ARGUMENTS = re.compile(r"<[^<>]*>")
 PRIVATE_MODIFIER = re.compile(r"\b(?:private|fileprivate)\b(?!\s*\(set\))")
 NOT_A_NAME = frozenset(
-    {"func", "var", "let", "class", "struct", "enum", "protocol", "actor", "init", "subscript"}
+    {"func", "var", "let", "class", "struct", "enum", "protocol", "actor", "init", "subscript", "macro"}
 )
 
 _SWIFT_CODE_SPECIALS = re.compile(r'[/"#]')
 _SWIFT_INTERP_SPECIALS = re.compile(r'[/"#()]')
+_REGEX_PRECEDING_CHARS = frozenset("=(,:;[{?!&|~")
+_REGEX_PRECEDING_WORDS = frozenset({"return", "case", "in", "where", "try", "await", "throw"})
+_TRAILING_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _escape_pattern(hashes: int) -> re.Pattern[str]:
@@ -86,6 +90,54 @@ def _blank(chunk: str) -> str:
     return "\n" * chunk.count("\n") or " "
 
 
+def _can_start_bare_regex(preceding_code: str) -> bool:
+    stripped = preceding_code.rstrip(" \t")
+    if not stripped:
+        return True
+    last = stripped[-1]
+    if last in _REGEX_PRECEDING_CHARS:
+        return True
+    match = _TRAILING_WORD.search(stripped)
+    return bool(match and match.group(0) in _REGEX_PRECEDING_WORDS)
+
+
+def _bare_regex_end(text: str, slash_index: int) -> int | None:
+    """Return index right after closing `/` of a Swift 5.7+ bare `/.../` regex literal, or None."""
+    length = len(text)
+    if slash_index + 1 >= length:
+        return None
+    first = text[slash_index + 1]
+    if first in " \t\r\n/*":
+        return None
+    j = slash_index + 1
+    in_class = False
+    while j < length:
+        ch = text[j]
+        if ch in "\r\n":
+            return None
+        if ch == "\\":
+            j += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+        elif ch == "[":
+            in_class = True
+        elif ch == "/":
+            return j + 1
+        j += 1
+    return None
+
+
+def _extended_regex_end(text: str, start_after_open: int, hashes: int) -> int | None:
+    """Return index right after closing `/###` of a Swift `#/.../#` extended regex literal, or None."""
+    terminator = "/" + "#" * hashes
+    end = text.find(terminator, start_after_open)
+    if end < 0:
+        return None
+    return end + len(terminator)
+
+
 def _scan_swift_raw(text: str) -> tuple[str, str, list[tuple[str, int]]]:
     code: list[str] = []
     visible: list[str] = []
@@ -104,6 +156,7 @@ def _scan_swift_raw(text: str) -> tuple[str, str, list[tuple[str, int]]]:
             if not event:
                 break
             token = event.group(0)
+            token_start = event.start()
             index = event.end()
             if token == "//":
                 newline = text.find("\n", index)
@@ -119,6 +172,32 @@ def _scan_swift_raw(text: str) -> tuple[str, str, list[tuple[str, int]]]:
                     index = nested.end()
                 code.append(" ")
                 visible.append(" ")
+            elif token == "/":
+                line_start = text.rfind("\n", 0, token_start) + 1
+                regex_end = (
+                    _bare_regex_end(text, token_start)
+                    if _can_start_bare_regex(text[line_start:token_start])
+                    else None
+                )
+                if regex_end is not None:
+                    raw = text[token_start:regex_end]
+                    code.append(_blank(raw))
+                    visible.append(raw)
+                    index = regex_end
+                else:
+                    code.append(" " if interpolated else "/")
+                    visible.append("/")
+            elif token.endswith("/") and token.startswith("#"):
+                hashes = len(token) - 1
+                regex_end = _extended_regex_end(text, index, hashes)
+                if regex_end is not None:
+                    raw = text[token_start:regex_end]
+                    code.append(_blank(raw))
+                    visible.append(raw)
+                    index = regex_end
+                else:
+                    code.append(" " if interpolated else token)
+                    visible.append(token)
             elif token == "(":
                 top[1] += 1
                 code.append(" " if interpolated else token)
@@ -178,7 +257,7 @@ def _scan_swift_raw(text: str) -> tuple[str, str, list[tuple[str, int]]]:
 
 
 def scan_swift(text: str) -> tuple[str, str, list[str]]:
-    """Return (code with comments removed and string bodies blanked,
+    """Return (code with comments removed and string/regex bodies blanked,
     text with comments removed, raw string literal bodies)."""
     code, visible, raw_literals = _scan_swift_raw(text)
     return code, visible, [body for body, _ in raw_literals]
@@ -211,6 +290,7 @@ def extract_facts(text: str, test_role: bool) -> dict:
     current_top_type: str | None = None
     pending_suite_attr = False
     pending_test_attr = False
+    cond_stack: list[tuple[int, list | None, str | None, list[int]]] = []
 
     for match in DECLARATION.finditer(code):
         token = match.group(0)
@@ -229,7 +309,33 @@ def extract_facts(text: str, test_role: bool) -> dict:
                 current_top_type = None
             continue
 
-        attr = match.group(1)
+        directive = match.group(1)
+        if directive is not None:
+            line_start = code.rfind("\n", 0, match.start()) + 1
+            if code[line_start:match.start()].strip():
+                continue
+            if directive == "if":
+                cond_stack.append((depth, current_extension, current_top_type, []))
+            elif directive in ("elseif", "elif", "else"):
+                if cond_stack:
+                    entry_depth, entry_ext, entry_top, exits = cond_stack[-1]
+                    exits.append(depth)
+                    depth = entry_depth
+                    current_extension = entry_ext
+                    current_top_type = entry_top
+                    pending_extension = None
+                    pending_top_type = None
+            elif directive == "endif":
+                if cond_stack:
+                    _, _, _, exits = cond_stack.pop()
+                    exits.append(depth)
+                    depth = min(exits)
+                    if depth == 0:
+                        current_extension = None
+                        current_top_type = None
+            continue
+
+        attr = match.group(2)
         if attr is not None:
             if attr == "Suite":
                 if depth == 0:
@@ -243,9 +349,12 @@ def extract_facts(text: str, test_role: bool) -> dict:
                     suites.add(current_top_type)
             continue
 
+        if depth > 1 or (depth == 1 and current_extension is None):
+            continue
+
         line_start = code.rfind("\n", 0, match.start()) + 1
         private = bool(PRIVATE_MODIFIER.search(code, line_start, match.start()))
-        keyword = match.group(2)
+        keyword = match.group(3)
 
         if keyword == "extension":
             extended = EXTENDED_NAME.match(code, match.end())
@@ -259,14 +368,24 @@ def extract_facts(text: str, test_role: bool) -> dict:
             continue
 
         declared = DECLARED_NAME.match(code, match.end())
-        if not declared or declared.group(1) in NOT_A_NAME:
+        if not declared:
             continue
-        name = declared.group(1)
+        raw_name = declared.group(1)
+        plain_name = declared.group(2)
+        if plain_name is not None and plain_name in NOT_A_NAME:
+            continue
+        name = raw_name if raw_name is not None else plain_name
+        if not name:
+            continue
 
         if depth == 0:
             if keyword == "class":
                 tail = CLASS_TAIL.match(code, declared.end())
-                classes[name] = superclass_names(tail.group(1)) if tail else []
+                supers = superclass_names(tail.group(1)) if tail else []
+                existing = classes.setdefault(name, [])
+                for parent in supers:
+                    if parent not in existing:
+                        existing.append(parent)
             if keyword in ("class", "struct", "actor", "enum"):
                 pending_top_type = name
                 if pending_suite_attr:
@@ -317,6 +436,7 @@ class _Mode(Enum):
     CODE = auto()
     STRING = auto()
     BLOCK = auto()
+    EXTENDED_REGEX = auto()
 
 
 @dataclass
@@ -364,6 +484,16 @@ def _lex_swift_lines(numbered: list[tuple[int, str]]) -> _SwiftLexed:
                 if top.depth == 0:
                     line_spans.append((fragment_start, i))
                     stack.pop()
+                continue
+
+            if top.mode is _Mode.EXTENDED_REGEX:
+                terminator = "/" + "#" * top.hashes
+                end = text.find(terminator, i)
+                if end < 0:
+                    break
+                code.append(terminator)
+                i = end + len(terminator)
+                stack.pop()
                 continue
 
             if top.mode is _Mode.STRING:
@@ -430,10 +560,22 @@ def _lex_swift_lines(numbered: list[tuple[int, str]]) -> _SwiftLexed:
                 fragment_start = i
                 i += 2
                 continue
+            if ch == "/":
+                preceding = text[:i].lstrip(LINE_START_PROBE)
+                regex_end = _bare_regex_end(text, i) if _can_start_bare_regex(preceding) else None
+                if regex_end is not None:
+                    code.append(text[i:regex_end])
+                    i = regex_end
+                    continue
 
             hashes = 0
             while text.startswith("#", i + hashes):
                 hashes += 1
+            if hashes > 0 and text.startswith("/", i + hashes):
+                stack.append(_Frame(_Mode.EXTENDED_REGEX, hashes=hashes))
+                code.append("#" * hashes + "/")
+                i += hashes + 1
+                continue
             if text.startswith('"', i + hashes):
                 triple = text.startswith('"""', i + hashes)
                 closer = '"""' if triple else '"'

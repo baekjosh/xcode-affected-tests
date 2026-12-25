@@ -40,6 +40,7 @@ class FactsCache:
         self.path = resolved_dir / "facts.json"
         self.entries: dict[str, dict] = {}
         self.used: list[str] = []
+        self._dirty = False
         if not self.enabled:
             return
         try:
@@ -48,6 +49,8 @@ class FactsCache:
                 raw_entries = stored.get("entries")
                 if isinstance(raw_entries, dict):
                     self.entries = raw_entries
+                    if len(self.entries) > self.max_entries:
+                        self._dirty = True
         except (OSError, ValueError, KeyError):
             self.entries = {}
 
@@ -61,6 +64,8 @@ class FactsCache:
                 result[path] = self.entries[key]
             else:
                 missing.append((path, blob, test_role))
+        if missing:
+            self._dirty = True
         texts = tree.read_blobs([(path, blob) for path, blob, _ in missing])
         for path, blob, test_role in missing:
             facts = extract_facts(texts[path], test_role)
@@ -69,21 +74,27 @@ class FactsCache:
         return result
 
     def save(self) -> None:
-        if not self.enabled:
+        if not self.enabled or not self._dirty:
             return
         keep = list(dict.fromkeys(self.used))
         kept = set(keep)
         keep += [key for key in self.entries if key not in kept]
         bounded = {key: self.entries[key] for key in keep[:self.max_entries]}
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle, temporary = tempfile.mkstemp(dir=self.path.parent, prefix=".facts-")
+        temporary: str | None = None
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            handle, temporary = tempfile.mkstemp(dir=self.path.parent, prefix=".facts-")
             with os.fdopen(handle, "w", encoding="utf-8") as stream:
                 json.dump({"version": FACTS_VERSION, "entries": bounded}, stream, separators=(",", ":"))
             os.replace(temporary, self.path)
-        except Exception:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-            raise
+            self._dirty = False
+        except OSError as error:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+            print(
+                f"xcode-affected-tests: warning: could not write cache {self.path}: {error}",
+                file=sys.stderr,
+            )

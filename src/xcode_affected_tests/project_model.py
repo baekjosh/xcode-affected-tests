@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import posixpath
+import re
 import subprocess
 from typing import Any
 
@@ -14,6 +15,8 @@ UI_PRODUCT_TYPE = "com.apple.product-type.bundle.ui-testing"
 TEST_PRODUCT_TYPES = frozenset({UNIT_PRODUCT_TYPE, UI_PRODUCT_TYPE})
 MAX_PATH_DEPTH = 32
 PLUTIL_TIMEOUT_SECONDS = 60
+
+_BUILD_SETTING_VAR = re.compile(r"^\$[\(\{][^)\}]*[\)\}]$")
 
 
 def _collect_build_setting(
@@ -33,21 +36,22 @@ def _collect_build_setting(
         preferred = [cfg for cfg in configs if cfg.get("name") == default_name]
         if preferred:
             configs = preferred + [cfg for cfg in configs if cfg not in preferred]
-    values: list[str] = []
     for cfg in configs:
         settings = cfg.get("buildSettings", {})
         if not isinstance(settings, dict):
             continue
         raw = settings.get(key)
+        tokens: list[str] = []
         if isinstance(raw, str):
-            values.extend(raw.split())
+            tokens.extend(raw.split())
         elif isinstance(raw, list):
             for item in raw:
                 if isinstance(item, str):
-                    values.extend(item.split())
-        if values:
-            break
-    return values
+                    tokens.extend(item.split())
+        cleaned = [token for token in tokens if token and not _BUILD_SETTING_VAR.match(token)]
+        if cleaned:
+            return cleaned
+    return []
 
 
 def _platform_from_sdk(sdk: str) -> str | None:
@@ -65,37 +69,36 @@ def _platform_from_sdk(sdk: str) -> str | None:
     return None
 
 
-def _detect_platform(
-    target_item: dict[str, Any],
-    project_item: dict[str, Any] | None,
-    objects: dict[str, Any],
-) -> str:
-    target_cfg = target_item.get("buildConfigurationList")
-    project_cfg = project_item.get("buildConfigurationList") if project_item else None
-
-    platforms_raw = _collect_build_setting(target_cfg, objects, "SUPPORTED_PLATFORMS")
-    if not platforms_raw:
-        platforms_raw = _collect_build_setting(project_cfg, objects, "SUPPORTED_PLATFORMS")
-
+def _platforms_from_tokens(tokens: list[str]) -> frozenset[str]:
     detected: set[str] = set()
-    for token in platforms_raw:
+    for token in tokens:
         mapped = _platform_from_sdk(token)
         if mapped:
             detected.add(mapped)
-    if len(detected) == 1:
-        return next(iter(detected))
+    return frozenset(detected)
 
-    sdk_raw = _collect_build_setting(target_cfg, objects, "SDKROOT")
-    if not sdk_raw:
-        sdk_raw = _collect_build_setting(project_cfg, objects, "SDKROOT")
-    for token in sdk_raw:
-        mapped = _platform_from_sdk(token)
-        if mapped:
-            return mapped
 
-    if len(detected) > 1:
-        return "multi"
-    return "unknown"
+def _detect_platforms(
+    target_item: dict[str, Any],
+    project_item: dict[str, Any] | None,
+    objects: dict[str, Any],
+) -> frozenset[str]:
+    """Detect target platform set using strict Xcode build-setting precedence:
+    target.SUPPORTED_PLATFORMS -> target.SDKROOT -> project.SUPPORTED_PLATFORMS -> project.SDKROOT."""
+    target_cfg = target_item.get("buildConfigurationList")
+    project_cfg = project_item.get("buildConfigurationList") if project_item else None
+
+    for cfg_list, key in (
+        (target_cfg, "SUPPORTED_PLATFORMS"),
+        (target_cfg, "SDKROOT"),
+        (project_cfg, "SUPPORTED_PLATFORMS"),
+        (project_cfg, "SDKROOT"),
+    ):
+        found = _platforms_from_tokens(_collect_build_setting(cfg_list, objects, key))
+        if found:
+            return found
+
+    return frozenset({"unknown"})
 
 
 def _load_pbxproj_json(text: str, project_label: str) -> dict[str, Any]:
@@ -114,7 +117,7 @@ def _load_pbxproj_json(text: str, project_label: str) -> dict[str, Any]:
             except json.JSONDecodeError:
                 pass
             else:
-                if isinstance(parsed, dict):
+                if isinstance(parsed, dict) and isinstance(parsed.get("objects"), dict):
                     return parsed
         raise SelectorError(
             f"plutil is required to parse {project_label} (macOS tool not found)"
@@ -140,8 +143,13 @@ class ProjectModel:
     explicit_sources: dict[str, set[str]] = field(default_factory=dict)
     explicit_resources: dict[str, set[str]] = field(default_factory=dict)
     target_types: dict[str, str] = field(default_factory=dict)
-    target_platforms: dict[str, str] = field(default_factory=dict)
+    target_platforms: dict[str, frozenset[str]] = field(default_factory=dict)
     local_packages: list[str] = field(default_factory=list)
+    _roots_by_path: dict[str, list[tuple[set[str], dict[str, frozenset[str]]]]] = field(
+        default_factory=dict, repr=False
+    )
+    _explicit_all: dict[str, set[str]] = field(default_factory=dict, repr=False)
+    _targets_cache: dict[str, frozenset[str]] = field(default_factory=dict, repr=False)
 
     @classmethod
     def parse(
@@ -204,19 +212,19 @@ class ProjectModel:
             if not isinstance(name, str) or not name:
                 continue
             model.target_types[name] = str(item.get("productType", ""))
-            model.target_platforms[name] = _detect_platform(item, project_item, objects)
+            model.target_platforms[name] = _detect_platforms(item, project_item, objects)
             target_roots[identifier] = set(item.get("fileSystemSynchronizedGroups", []))
             for phase_id in item.get("buildPhases", []):
                 phase = objects.get(phase_id)
                 if not isinstance(phase, dict):
                     continue
-                phase_to_target[phase_id] = name
                 bucket = {
                     "PBXSourcesBuildPhase": model.explicit_sources,
                     "PBXResourcesBuildPhase": model.explicit_resources,
                 }.get(phase.get("isa"))
                 if bucket is None:
                     continue
+                phase_to_target[phase_id] = name
                 for build_file in phase.get("files", []):
                     build_obj = objects.get(build_file)
                     if not isinstance(build_obj, dict):
@@ -239,7 +247,7 @@ class ProjectModel:
             if not isinstance(item, dict) or item.get("isa") != "PBXFileSystemSynchronizedRootGroup":
                 continue
             root_path = path_of(identifier)
-            if not root_path or root_path == ".":
+            if not root_path:
                 continue
             members = {
                 objects[target]["name"]
@@ -260,7 +268,9 @@ class ProjectModel:
                 if not target_name:
                     continue
                 entries = [
-                    entry for entry in exception.get("membershipExceptions", []) if isinstance(entry, str)
+                    entry.rstrip("/")
+                    for entry in exception.get("membershipExceptions", [])
+                    if isinstance(entry, str) and entry.rstrip("/")
                 ]
                 exceptions.setdefault(target_name, []).extend(entries)
             model.roots.append((root_path, members, exceptions))
@@ -278,26 +288,75 @@ class ProjectModel:
                 continue
             local_packages.add(normalized)
         model.local_packages = sorted(local_packages)
+        model._build_lookup_tables()
         return model
 
-    def targets_of(self, path: str) -> set[str]:
-        targets: set[str] = set()
+    def _build_lookup_tables(self) -> None:
+        self._roots_by_path.clear()
+        self._explicit_all.clear()
+        self._targets_cache.clear()
         for root_path, members, exceptions in self.roots:
-            if not path.startswith(root_path + "/"):
-                continue
-            relative = path[len(root_path) + 1:]
-            for target in members | set(exceptions):
-                listed = any(
-                    relative == entry or relative.startswith(entry + "/")
-                    for entry in exceptions.get(target, [])
-                )
-                if (target in members) != listed:
-                    targets.add(target)
+            exc_sets = {
+                target: frozenset(cleaned for entry in entries if (cleaned := entry.rstrip("/")))
+                for target, entries in exceptions.items()
+            }
+            self._roots_by_path.setdefault(root_path, []).append((members, exc_sets))
         for table in (self.explicit_sources, self.explicit_resources):
             for listed, names in table.items():
-                if path == listed or path.startswith(listed + "/"):
-                    targets |= names
-        return targets
+                self._explicit_all.setdefault(listed, set()).update(names)
+
+    def targets_of(self, path: str) -> set[str]:
+        cached = self._targets_cache.get(path)
+        if cached is not None:
+            return set(cached)
+        if not self._roots_by_path and not self._explicit_all and (self.roots or self.explicit_sources or self.explicit_resources):
+            self._build_lookup_tables()
+
+        targets: set[str] = set()
+        parts = path.split("/")
+
+        def check_root(root_key: str, relative: str) -> None:
+            root_entries = self._roots_by_path.get(root_key)
+            if not root_entries:
+                return
+            rel_parts = relative.split("/")
+            rel_prefixes = {relative}
+            if len(rel_parts) > 1:
+                acc = rel_parts[0]
+                rel_prefixes.add(acc)
+                for part in rel_parts[1:-1]:
+                    acc = f"{acc}/{part}"
+                    rel_prefixes.add(acc)
+            for members, exc_sets in root_entries:
+                for target in members | set(exc_sets):
+                    exc = exc_sets.get(target)
+                    listed = bool(exc and not exc.isdisjoint(rel_prefixes))
+                    if (target in members) != listed:
+                        targets.add(target)
+
+        if "." in self._roots_by_path:
+            check_root(".", path)
+
+        if len(parts) > 1:
+            prefix = parts[0]
+            check_root(prefix, path[len(prefix) + 1:])
+            explicit = self._explicit_all.get(prefix)
+            if explicit:
+                targets |= explicit
+            for idx in range(1, len(parts) - 1):
+                prefix = f"{prefix}/{parts[idx]}"
+                check_root(prefix, path[len(prefix) + 1:])
+                explicit = self._explicit_all.get(prefix)
+                if explicit:
+                    targets |= explicit
+
+        exact_explicit = self._explicit_all.get(path)
+        if exact_explicit:
+            targets |= exact_explicit
+
+        frozen = frozenset(targets)
+        self._targets_cache[path] = frozen
+        return set(frozen)
 
     def product_targets(self, path: str) -> set[str]:
         return {

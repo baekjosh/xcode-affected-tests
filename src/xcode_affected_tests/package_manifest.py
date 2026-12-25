@@ -1,4 +1,4 @@
-"""Declarative SwiftPM Package.swift target parser."""
+"""Declarative SwiftPM Package.swift target and local-package parser."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,6 +8,7 @@ import re
 from .swift_lexer import scan_swift
 
 _TARGET_CALL = re.compile(r"\.(target|testTarget|executableTarget|macro)\s*\(")
+_PACKAGE_CALL = re.compile(r"\.package\s*\(")
 _STRING_LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _ARG_LABEL = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$", re.S)
 
@@ -133,11 +134,20 @@ def _parse_string_list_arg(value: str | None) -> list[str] | None:
 
 
 def parse_package(text: str, package_root: str = "") -> list[PackageTarget]:
-    """Parse declarative .target/.testTarget/.executableTarget/.macro entries from Package.swift."""
+    """Parse top-level declarative .target/.testTarget/.executableTarget/.macro entries.
+
+    Advances past each matched call's closing parenthesis so nested `.target(name: ...)`
+    dependency references inside `dependencies:` never create phantom duplicate targets.
+    """
     _, visible, _ = scan_swift(text)
     targets: list[PackageTarget] = []
-    for opening in _TARGET_CALL.finditer(visible):
+    cursor = 0
+    while True:
+        opening = _TARGET_CALL.search(visible, cursor)
+        if opening is None:
+            break
         close = _find_matching_paren(visible, opening.end())
+        cursor = close + 1
         block = visible[opening.end():close]
         args = _split_top_level_args(block)
         name = _parse_string_arg(args.get("name"))
@@ -164,3 +174,27 @@ def parse_package(text: str, package_root: str = "") -> list[PackageTarget]:
             )
         )
     return targets
+
+
+def parse_local_package_paths(text: str, package_root: str = "") -> list[str]:
+    """Extract local `.package(path: "...")` dependencies normalized relative to the repository root."""
+    _, visible, _ = scan_swift(text)
+    found: set[str] = set()
+    cursor = 0
+    while True:
+        opening = _PACKAGE_CALL.search(visible, cursor)
+        if opening is None:
+            break
+        close = _find_matching_paren(visible, opening.end())
+        cursor = close + 1
+        block = visible[opening.end():close]
+        args = _split_top_level_args(block)
+        raw_path = _parse_string_arg(args.get("path"))
+        if not raw_path or raw_path.startswith("/") or "\\" in raw_path:
+            continue
+        joined = posixpath.join(package_root, raw_path) if package_root else raw_path
+        normalized = posixpath.normpath(joined)
+        if normalized in ("", ".", "..") or normalized.startswith("../"):
+            continue
+        found.add(normalized)
+    return sorted(found)

@@ -5,6 +5,7 @@ import argparse
 from dataclasses import replace
 import json
 from pathlib import Path
+import posixpath
 import subprocess
 import sys
 from typing import Iterable
@@ -12,8 +13,18 @@ from typing import Iterable
 from . import __version__
 from .config import SelectorConfig, load_config
 from .errors import SelectorError
-from .git_tree import changed_paths_from_git_diff
+from .git_tree import changed_paths_from_git_diff, resolve_commit
 from .selector import UNKNOWN_UI_REACH, Index, Selection, compile_error_files, report, select
+
+
+def _normalize_changed_path(raw: str) -> str | None:
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    normalized = posixpath.normpath(stripped)
+    if normalized in ("", "."):
+        return None
+    return normalized
 
 
 def read_changed(path: Path) -> list[str]:
@@ -21,7 +32,10 @@ def read_changed(path: Path) -> list[str]:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
         raise SelectorError(f"cannot read --changed-paths {path}: {error}") from error
-    return list(dict.fromkeys(line.strip() for line in text.splitlines() if line.strip()))
+    normalized = [
+        item for line in text.splitlines() if (item := _normalize_changed_path(line)) is not None
+    ]
+    return list(dict.fromkeys(normalized))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -98,7 +112,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME",
-        help="filter xcodebuild selectors by detected platform (ios, macos, tvos, watchos, visionos, unknown)",
+        help="filter targets and decision by platform (ios, macos, tvos, watchos, visionos, spm, unknown)",
+    )
+    parser.add_argument(
+        "--package-path",
+        metavar="DIR",
+        help="select filters for a specific local SwiftPM package directory when using --format spm",
     )
     parser.add_argument(
         "--all",
@@ -125,6 +144,7 @@ def _format_summary(output: dict) -> str:
         f"{item['path']}{' key ' + repr(item['key']) if 'key' in item else ''} ({item['reason']})"
         for item in output["unmapped"]
     )
+    local_spm_count = sum(len(items) for items in output["local_spm_filters"].values())
     summary = (
         f"xcode-affected-tests: decision={output['decision']} "
         f"classes={output['selected_class_count']} "
@@ -132,6 +152,8 @@ def _format_summary(output: dict) -> str:
         f"xcodebuild={len(output['xcodebuild_selectors'])} "
         f"spm={len(output['spm_filters'])}"
     )
+    if local_spm_count:
+        summary += f" local-spm={local_spm_count}"
     if output["whole_ui_bundle"]:
         summary += f" whole-ui-bundle: {output['whole_ui_bundle']}"
     if unmapped:
@@ -155,10 +177,22 @@ def main(argv: Iterable[str] | None = None) -> int:
             config = replace(config, cache_dir=str(arguments.cache_dir.expanduser().resolve()))
 
         bases = list(arguments.base)
+        effective_rev = arguments.rev
         if arguments.changed_paths is not None:
             changed = read_changed(arguments.changed_paths)
         elif arguments.git_diff is not None:
-            changed, inferred_base = changed_paths_from_git_diff(root, arguments.git_diff, arguments.rev)
+            changed, inferred_base, explicit_target = changed_paths_from_git_diff(
+                root, arguments.git_diff, arguments.rev
+            )
+            if explicit_target is not None:
+                if arguments.rev is not None:
+                    rev_sha = resolve_commit(root, arguments.rev, "--rev")
+                    if rev_sha != explicit_target:
+                        raise SelectorError(
+                            f"conflicting --rev {arguments.rev!r} and --git-diff target in {arguments.git_diff!r}"
+                        )
+                else:
+                    effective_rev = explicit_target
             if not arguments.no_base and not bases:
                 bases = [inferred_base]
         else:
@@ -171,10 +205,11 @@ def main(argv: Iterable[str] | None = None) -> int:
 
         index = Index(
             root=root,
-            revision=arguments.rev,
+            revision=effective_rev,
             bases=bases,
             config=config,
             use_cache=not arguments.no_cache,
+            load_facts=arguments.all is None,
         )
         if arguments.all is not None:
             selection = Selection(
@@ -196,8 +231,13 @@ def main(argv: Iterable[str] | None = None) -> int:
             print(f"-only-testing:{selector}")
     elif arguments.format == "spm":
         print(_format_summary(output), file=sys.stderr)
-        for spm_filter in output["spm_filters"]:
-            print(f"--filter {spm_filter}")
+        if arguments.package_path is not None:
+            pkg_key = posixpath.normpath(arguments.package_path.strip())
+            selected_filters = output["local_spm_filters"].get(pkg_key, [])
+        else:
+            selected_filters = output["spm_filters"]
+        for spm_filter in selected_filters:
+            print(f"--filter={spm_filter}")
     else:
         print(json.dumps(output, indent=2))
     return 0

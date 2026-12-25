@@ -1,4 +1,5 @@
-"""Tests for generalized features: auto-discovery, pure SwiftPM, Swift Testing, --git-diff, formats, and config."""
+"""Tests for generalized features and audit regressions: auto-discovery, multiplatform,
+monorepo subdirs, pure/local SwiftPM, Swift Testing, shared files, --git-diff, formats, and config."""
 from __future__ import annotations
 
 import json
@@ -8,6 +9,7 @@ import unittest
 from tests.test_selector_contracts import (
     APP,
     PROJECT,
+    UI,
     UNIT,
     RepoFixture,
     SelectorFixtureCase,
@@ -15,7 +17,8 @@ from tests.test_selector_contracts import (
     target,
     xctest,
 )
-from xcode_affected_tests.package_manifest import parse_package
+from xcode_affected_tests.package_manifest import parse_local_package_paths, parse_package
+from xcode_affected_tests.project_model import ProjectModel
 from xcode_affected_tests.swift_lexer import extract_facts, is_comment_only_change, swift_unescape
 
 
@@ -31,6 +34,12 @@ class AutoDiscoveryAndPlatformTests(SelectorFixtureCase):
             extra=("--project", "DemoApp.xcodeproj"),
         )
         self.assertEqual(selected["bundles"], {"DemoAppTests": ["ThingTests"]})
+
+    def test_ignored_dir_names_at_any_segment_are_skipped_during_xcodeproj_discovery(self) -> None:
+        self.fixture.write("Vendor/Pods/ThirdParty.xcodeproj/project.pbxproj", json.dumps(PROJECT, indent=1))
+        self.fixture.write("Sub/.build/Generated.xcodeproj/project.pbxproj", json.dumps(PROJECT, indent=1))
+        report = self.fixture.report("DemoApp/Models/Thing.swift")
+        self.assertEqual(report["bundles"], {"DemoAppTests": ["ThingTests"]})
 
     def test_nested_xcodeproj_auto_discovered_with_relative_source_root(self) -> None:
         nested_project = {
@@ -105,14 +114,197 @@ class AutoDiscoveryAndPlatformTests(SelectorFixtureCase):
             extra=("--format", "spm"),
         )
         self.assertEqual(spm_out.returncode, 0, spm_out.stderr)
-        self.assertEqual(spm_out.stdout.splitlines(), ["--filter CoreLibTests.ClockTests"])
+        self.assertEqual(spm_out.stdout.splitlines(), ["--filter=CoreLibTests.ClockTests"])
 
         none_out = self.fixture.select("DemoApp/Docs/Notes.md", extra=("--format", "xcodebuild"))
         self.assertEqual(none_out.returncode, 0, none_out.stderr)
         self.assertEqual(none_out.stdout, "")
 
+    def test_platform_filter_recomputes_decision_bundles_and_counts_consistently(self) -> None:
+        # macOS-only edit queried with --platform ios must return decision="none"
+        ios_on_mac_edit = self.fixture.report("DemoMac/MacThing.swift", extra=("--platform", "ios"))
+        self.assertEqual(ios_on_mac_edit["decision"], "none")
+        self.assertEqual(ios_on_mac_edit["bundles"], {})
+        self.assertEqual(ios_on_mac_edit["xcodebuild_selectors"], [])
+        self.assertEqual(ios_on_mac_edit["selected_class_count"], 0)
+        self.assertEqual(ios_on_mac_edit["reached_files"], {})
 
-class PureSwiftPMTests(unittest.TestCase):
+        # Unmapped full trigger on a platform with zero targets returns decision="none"
+        watchos_on_full = self.fixture.report("DemoApp/Resources/Copy.json", extra=("--platform", "watchos"))
+        self.assertEqual(watchos_on_full["decision"], "none")
+        self.assertEqual(watchos_on_full["xcodebuild_selectors"], [])
+        self.assertIsNone(watchos_on_full["whole_ui_bundle"])
+
+        # Fan-out ceiling hit in iOS bundle does not trigger macOS full run
+        many = "import XCTest\n\n" + "".join(
+            f"final class Big{i}Tests: XCTestCase {{}}\n" for i in range(405)
+        )
+        self.fixture.write("DemoAppTests/BigTests.swift", many)
+        mac_on_ios_fanout = self.fixture.report("DemoAppTests/BigTests.swift", extra=("--platform", "macos"))
+        self.assertEqual(mac_on_ios_fanout["decision"], "none")
+        self.assertEqual(mac_on_ios_fanout["unmapped"], [])
+        self.assertEqual(mac_on_ios_fanout["xcodebuild_selectors"], [])
+
+    def test_multiplatform_sdkroot_auto_inherited_stripping_and_precedence(self) -> None:
+        proj = json.loads(json.dumps(PROJECT))
+        objs = proj["objects"]
+        # Target with SDKROOT=macosx and SUPPORTED_PLATFORMS=$(inherited): target SDKROOT must beat project SUPPORTED_PLATFORMS!
+        objs["MAC_DEBUG"]["buildSettings"] = {
+            "SUPPORTED_PLATFORMS": "$(inherited)",
+            "SDKROOT": "macosx",
+        }
+        # Multiplatform target with SDKROOT=auto + SUPPORTED_PLATFORMS spanning ios and macos
+        objs["MULTI_CFGLIST"] = {
+            "isa": "XCConfigurationList",
+            "buildConfigurations": ["MULTI_DEBUG"],
+            "defaultConfigurationName": "Debug",
+        }
+        objs["MULTI_DEBUG"] = {
+            "isa": "XCBuildConfiguration",
+            "name": "Debug",
+            "buildSettings": {
+                "SDKROOT": "auto",
+                "SUPPORTED_PLATFORMS": "$(inherited) iphoneos iphonesimulator macosx",
+            },
+        }
+        objs["ROOT_MULTI"] = synchronized("MultiTests")
+        objs["MAIN"]["children"].append("ROOT_MULTI")
+        objs["MULTI_TESTS"] = target("SharedMultiTests", UNIT, ("ROOT_MULTI",), config_list="MULTI_CFGLIST")
+        objs["PROJECT"]["targets"].append("MULTI_TESTS")
+
+        self.fixture.write("DemoApp.xcodeproj/project.pbxproj", json.dumps(proj, indent=1))
+        self.fixture.write("MultiTests/SharedThingTests.swift", xctest("SharedThingTests", "_ = Thing()"))
+
+        mac_check = self.fixture.report("DemoMac/MacThing.swift")
+        self.assertEqual(mac_check["bundle_platforms"]["DemoMacTests"], "macos")
+
+        ios_multi = self.fixture.report("DemoApp/Models/Thing.swift", extra=("--platform", "ios"))
+        self.assertEqual(ios_multi["decision"], "selected")
+        self.assertEqual(
+            ios_multi["bundles"],
+            {"DemoAppTests": ["ThingTests"], "SharedMultiTests": ["SharedThingTests"]},
+        )
+        self.assertEqual(ios_multi["bundle_platforms"]["SharedMultiTests"], "ios,macos")
+
+        mac_multi = self.fixture.report("DemoApp/Models/Thing.swift", extra=("--platform", "macos"))
+        self.assertEqual(mac_multi["decision"], "selected")
+        self.assertEqual(mac_multi["bundles"], {"SharedMultiTests": ["SharedThingTests"]})
+        self.assertEqual(mac_multi["xcodebuild_selectors"], ["SharedMultiTests/SharedThingTests"])
+
+    def test_project_model_edge_cases_copy_files_trailing_slash_and_dot_root(self) -> None:
+        pbx = {
+            "archiveVersion": "1",
+            "objectVersion": "77",
+            "rootObject": "PROJ",
+            "objects": {
+                "PROJ": {"isa": "PBXProject", "mainGroup": "MAIN", "targets": ["APP"]},
+                "MAIN": {"isa": "PBXGroup", "sourceTree": "<group>", "children": ["ROOT_DOT"]},
+                "ROOT_DOT": synchronized(".", ("EXC_DIR", "EXC_COPY")),
+                "EXC_DIR": {
+                    "isa": "PBXFileSystemSynchronizedBuildFileExceptionSet",
+                    "membershipExceptions": ["Docs/"],
+                    "target": "APP",
+                },
+                "EXC_COPY": {
+                    "isa": "PBXFileSystemSynchronizedGroupBuildPhaseMembershipExceptionSet",
+                    "membershipExceptions": ["App/KeepMe.swift"],
+                    "buildPhase": "COPY_PHASE",
+                },
+                "COPY_PHASE": {"isa": "PBXCopyFilesBuildPhase", "files": []},
+                "APP": target("DotApp", APP, ("ROOT_DOT",), ("COPY_PHASE",)),
+            },
+        }
+        model = ProjectModel.parse(json.dumps(pbx))
+        self.assertEqual(model.targets_of("App/KeepMe.swift"), {"DotApp"})
+        self.assertEqual(model.targets_of("Docs/Guide.md"), set())
+
+
+class MonorepoSubdirTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fixture = RepoFixture(
+            {
+                ".gitignore": "ios/.cache/\nios/.changed\n",
+                "backend/server.py": "print('ok')\n",
+                "ios/MonoApp.xcodeproj/project.pbxproj": json.dumps(
+                    {
+                        "archiveVersion": "1",
+                        "objectVersion": "77",
+                        "rootObject": "PROJ",
+                        "objects": {
+                            "PROJ": {
+                                "isa": "PBXProject",
+                                "mainGroup": "MAIN",
+                                "targets": ["APP", "TESTS"],
+                            },
+                            "MAIN": {
+                                "isa": "PBXGroup",
+                                "sourceTree": "<group>",
+                                "children": ["R_APP", "R_TESTS"],
+                            },
+                            "R_APP": synchronized("App"),
+                            "R_TESTS": synchronized("AppTests"),
+                            "APP": target("MonoApp", APP, ("R_APP",)),
+                            "TESTS": target("MonoAppTests", UNIT, ("R_TESTS",)),
+                        },
+                    },
+                    indent=1,
+                ),
+                "ios/App/Engine.swift": "struct Engine {}\n",
+                "ios/AppTests/EngineTests.swift": xctest("EngineTests", "_ = Engine()"),
+                "ios/AppTests/OldMonoTests.swift": xctest("OldMonoTests", "_ = 1"),
+            }
+        )
+        self.addCleanup(self.fixture.close)
+        self.ios_root = self.fixture.root / "ios"
+
+    def run_ios_cli(self, *args: str) -> dict:
+        result = self.fixture.run_cli(
+            "--root",
+            str(self.ios_root),
+            "--cache-dir",
+            str(self.ios_root / ".cache"),
+            *args,
+            use_fixture_cache=False,
+        )
+        if result.returncode != 0:
+            raise AssertionError(result.stderr)
+        return json.loads(result.stdout)
+
+    def test_monorepo_subdir_supports_working_tree_git_diff_base_deletions_and_rev(self) -> None:
+        # Modify working-tree Swift file + unrelated backend file + untracked test file
+        self.fixture.write("backend/server.py", "print('changed')\n")
+        self.fixture.write("ios/App/Engine.swift", "struct Engine { let speed = 2 }\n")
+        self.fixture.write("ios/AppTests/NewMonoTests.swift", xctest("NewMonoTests", "_ = 2"))
+
+        diff_report = self.run_ios_cli("--git-diff", "HEAD")
+        self.assertEqual(diff_report["decision"], "selected")
+        self.assertEqual(diff_report["bundles"], {"MonoAppTests": ["EngineTests", "NewMonoTests"]})
+
+        # Comment-only edit elided under --git-diff HEAD inside subdir
+        self.fixture.commit("update engine")
+        self.fixture.write("ios/App/Engine.swift", "// note\nstruct Engine { let speed = 2 }\n")
+        comment_report = self.run_ios_cli("--git-diff", "HEAD")
+        self.assertEqual(comment_report["decision"], "none")
+
+        # Working-tree deletion recovery in monorepo subdir
+        self.fixture.write("ios/App/Engine.swift", "struct Engine { let speed = 2 }\n")
+        (self.ios_root / "AppTests/OldMonoTests.swift").unlink()
+        wt_del = self.run_ios_cli("--git-diff", "HEAD")
+        self.assertEqual(wt_del["retired_classes"], ["OldMonoTests"])
+
+        # Committed deletion + --rev in monorepo subdir
+        before_del = self.fixture.git("rev-parse", "HEAD")
+        self.fixture.commit("delete old mono test")
+        changed_file = self.ios_root / ".changed"
+        changed_file.write_text("AppTests/OldMonoTests.swift\n", encoding="utf-8")
+        committed_del = self.run_ios_cli("--changed-paths", str(changed_file))
+        self.assertEqual(committed_del["retired_classes"], ["OldMonoTests"])
+
+        rev_report = self.run_ios_cli("--changed-paths", str(changed_file), "--rev", before_del)
+        self.assertEqual(rev_report["bundles"], {"MonoAppTests": ["OldMonoTests"]})
+
+
+class PureAndLocalSwiftPMTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = RepoFixture(
             {
@@ -123,14 +315,19 @@ import PackageDescription
 
 let package = Package(
     name: "PureKit",
+    dependencies: [
+        .package(path: "Modules/LocalKit"),
+    ],
     targets: [
         // .target(name: "CommentedOut"),
         .target(
             dependencies: [
                 .product(name: "ExternalDep", package: "external-dep"),
+                .target(name: "SubHelper"),
             ],
             name: "PureCore"
         ),
+        .target(name: "SubHelper", exclude: ["Excluded.swift"]),
         .executableTarget(name: "PureCLI", dependencies: ["PureCore"]),
         .testTarget(name: "PureCoreTests", dependencies: ["PureCore"]),
         .testTarget(name: "PureCLITests", dependencies: ["PureCLI"]),
@@ -139,12 +336,43 @@ let package = Package(
 """,
                 "Sources/PureCore/Calculator.swift": "public struct Calculator { public init() {} }\n",
                 "Sources/PureCore/Resources/config.json": "{}\n",
+                "Sources/SubHelper/Helper.swift": "public struct SubHelperType {}\n",
+                "Sources/SubHelper/Excluded.swift": "public struct ExcludedSubType {}\n",
                 "Sources/PureCLI/Runner.swift": "struct CLIRunner {}\n",
                 "Tests/PureCoreTests/CalculatorTests.swift": (
                     "import Testing\n\n@Suite struct CalculatorTests {\n"
-                    "    @Test func creates() { _ = Calculator() }\n}\n"
+                    "    @Test func creates() { _ = Calculator(); _ = SubHelperType(); _ = ExcludedSubType() }\n}\n"
                 ),
                 "Tests/PureCLITests/RunnerTests.swift": xctest("RunnerTests", "_ = CLIRunner()"),
+                "Modules/LocalKit/Package.swift": """// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "LocalKit",
+    dependencies: [
+        .package(path: "../DeepCore"),
+    ],
+    targets: [
+        .target(name: "LocalKit"),
+        .testTarget(name: "LocalKitTests", dependencies: ["LocalKit"]),
+    ]
+)
+""",
+                "Modules/LocalKit/Sources/LocalKit/LocalEngine.swift": "public struct LocalEngine {}\n",
+                "Modules/LocalKit/Tests/LocalKitTests/LocalEngineTests.swift": xctest(
+                    "LocalEngineTests", "_ = LocalEngine(); _ = DeepAtom()"
+                ),
+                "Modules/DeepCore/Package.swift": """// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "DeepCore",
+    targets: [
+        .target(name: "DeepCore"),
+    ]
+)
+""",
+                "Modules/DeepCore/Sources/DeepCore/DeepAtom.swift": "public struct DeepAtom {}\n",
             }
         )
         self.addCleanup(self.fixture.close)
@@ -154,54 +382,144 @@ let package = Package(
         self.assertEqual(report["decision"], "selected")
         self.assertEqual(report["bundles"], {"package:PureCoreTests": ["CalculatorTests"]})
         self.assertEqual(report["spm_filters"], ["PureCoreTests.CalculatorTests"])
+        self.assertEqual(report["local_spm_filters"], {})
         self.assertEqual(report["xcodebuild_selectors"], [])
         self.assertIsNone(report["whole_ui_bundle"])
 
         spm_cli = self.fixture.select("Sources/PureCore/Calculator.swift", extra=("--format", "spm"))
         self.assertEqual(spm_cli.returncode, 0, spm_cli.stderr)
-        self.assertEqual(spm_cli.stdout.splitlines(), ["--filter PureCoreTests.CalculatorTests"])
+        self.assertEqual(spm_cli.stdout.splitlines(), ["--filter=PureCoreTests.CalculatorTests"])
+
+    def test_nested_target_dependency_does_not_negate_exclude(self) -> None:
+        excluded = self.fixture.report("Sources/SubHelper/Excluded.swift")
+        self.assertEqual(excluded["decision"], "none")
+        self.assertEqual(excluded["unreached"][0]["reason"], "Swift outside every target")
+
+        included = self.fixture.report("Sources/SubHelper/Helper.swift")
+        self.assertEqual(included["spm_filters"], ["PureCoreTests.CalculatorTests"])
+
+    def test_recursive_local_packages_and_local_spm_test_target_filters(self) -> None:
+        # Local package production change selects local testTarget in local_spm_filters
+        local_report = self.fixture.report("Modules/LocalKit/Sources/LocalKit/LocalEngine.swift")
+        self.assertEqual(local_report["decision"], "selected")
+        self.assertEqual(local_report["local_spm_filters"], {"Modules/LocalKit": ["LocalKitTests.LocalEngineTests"]})
+        self.assertEqual(
+            local_report["bundles"],
+            {"package:Modules/LocalKit:LocalKitTests": ["LocalEngineTests"]},
+        )
+
+        # --format spm --package-path emits --filter=... for that local package
+        local_cli = self.fixture.select(
+            "Modules/LocalKit/Sources/LocalKit/LocalEngine.swift",
+            extra=("--format", "spm", "--package-path", "Modules/LocalKit"),
+        )
+        self.assertEqual(local_cli.returncode, 0, local_cli.stderr)
+        self.assertEqual(local_cli.stdout.splitlines(), ["--filter=LocalKitTests.LocalEngineTests"])
+        self.assertIn("local-spm=1", local_cli.stderr)
+
+        # Transitive local package Modules/DeepCore discovered via Modules/LocalKit/Package.swift!
+        deep_report = self.fixture.report("Modules/DeepCore/Sources/DeepCore/DeepAtom.swift")
+        self.assertEqual(deep_report["decision"], "selected")
+        self.assertEqual(deep_report["local_spm_filters"], {"Modules/LocalKit": ["LocalKitTests.LocalEngineTests"]})
+
+        # Full decision populates both spm_filters and local_spm_filters
+        full_report = self.fixture.report("Package.swift")
+        self.assertEqual(full_report["decision"], "full")
+        self.assertEqual(full_report["spm_filters"], ["PureCLITests", "PureCoreTests"])
+        self.assertEqual(full_report["local_spm_filters"], {"Modules/LocalKit": ["LocalKitTests"]})
 
     def test_executable_target_is_production(self) -> None:
         report = self.fixture.report("Sources/PureCLI/Runner.swift")
         self.assertEqual(report["decision"], "selected")
         self.assertEqual(report["spm_filters"], ["PureCLITests.RunnerTests"])
 
-    def test_non_target_doc_reaches_nothing_and_package_manifest_forces_full(self) -> None:
+    def test_non_target_doc_reaches_nothing_and_non_swift_resource_forces_full(self) -> None:
         readme = self.fixture.report("README.md")
         self.assertEqual(readme["decision"], "none")
         self.assertEqual(readme["spm_filters"], [])
 
-        manifest = self.fixture.report("Package.swift")
-        self.assertEqual(manifest["decision"], "full")
-        self.assertEqual(manifest["spm_filters"], ["PureCLITests", "PureCoreTests"])
-        self.assertEqual(manifest["xcodebuild_selectors"], [])
-        self.assertIsNone(manifest["whole_ui_bundle"])
-
-    def test_non_swift_resource_inside_spm_target_forces_full(self) -> None:
-        report = self.fixture.report("Sources/PureCore/Resources/config.json")
-        self.assertEqual(report["decision"], "full")
+        resource = self.fixture.report("Sources/PureCore/Resources/config.json")
+        self.assertEqual(resource["decision"], "full")
         self.assertEqual(
-            report["unmapped"],
+            resource["unmapped"],
             [{"path": "Sources/PureCore/Resources/config.json", "reason": "resource bundled by PureCore"}],
         )
 
-    def test_package_parser_ignores_comments_and_nested_product_names(self) -> None:
+    def test_package_parser_ignores_comments_nested_targets_and_extracts_local_packages(self) -> None:
         manifest = (self.fixture.root / "Package.swift").read_text(encoding="utf-8")
         targets = parse_package(manifest)
-        self.assertEqual([t.name for t in targets], ["PureCore", "PureCLI", "PureCoreTests", "PureCLITests"])
+        self.assertEqual(
+            [t.name for t in targets],
+            ["PureCore", "SubHelper", "PureCLI", "PureCoreTests", "PureCLITests"],
+        )
+        self.assertEqual(parse_local_package_paths(manifest), ["Modules/LocalKit"])
+
+
+class SharedFilesExtensionsAndBasePropagationTests(SelectorFixtureCase):
+    def test_file_shared_by_app_and_ui_tests_seeds_both_domains(self) -> None:
+        proj = json.loads((self.fixture.root / "DemoApp.xcodeproj/project.pbxproj").read_text())
+        proj["objects"]["ROOT_APP"]["exceptions"].append("UI_SHARED_EXC")
+        proj["objects"]["UI_SHARED_EXC"] = {
+            "isa": "PBXFileSystemSynchronizedBuildFileExceptionSet",
+            "membershipExceptions": ["Shared/SharedIDs.swift"],
+            "target": "UITESTS",
+        }
+        self.fixture.write("DemoApp.xcodeproj/project.pbxproj", json.dumps(proj, indent=1))
+        self.fixture.write(
+            "DemoApp/Shared/SharedIDs.swift",
+            'enum SharedIDs {\n    static let submit = "submit_btn"\n}\n',
+        )
+        self.fixture.write(
+            "DemoAppTests/SharedIDsTests.swift",
+            xctest("SharedIDsTests", "_ = SharedIDs.submit"),
+        )
+        self.fixture.write(
+            "DemoAppUITests/SharedIDsUITests.swift",
+            xctest("SharedIDsUITests", "_ = SharedIDs.submit"),
+        )
+        report = self.fixture.report("DemoApp/Shared/SharedIDs.swift")
+        self.assertEqual(
+            report["bundles"],
+            {"DemoAppTests": ["SharedIDsTests"], "DemoAppUITests": ["SharedIDsUITests"]},
+        )
+
+    def test_xctest_extension_file_selects_extended_test_class(self) -> None:
+        self.fixture.write("DemoApp/Models/ExtraSubject.swift", "struct ExtraSubject {}\n")
+        self.fixture.write(
+            "DemoAppTests/ThingTests+Extra.swift",
+            "extension ThingTests {\n    func testExtra() { _ = ExtraSubject() }\n}\n",
+        )
+        from_prod = self.fixture.report("DemoApp/Models/ExtraSubject.swift")
+        self.assertEqual(from_prod["bundles"], {"DemoAppTests": ["ThingTests"]})
+
+        from_ext = self.fixture.report("DemoAppTests/ThingTests+Extra.swift")
+        self.assertEqual(from_ext["bundles"], {"DemoAppTests": ["ThingTests"]})
+
+    def test_base_test_case_propagates_to_subclasses_when_reached_from_production(self) -> None:
+        self.fixture.write("DemoApp/Models/BaseModel.swift", "struct BaseModel {}\n")
+        self.fixture.write(
+            "DemoAppTests/Support/BaseCase.swift",
+            "import XCTest\n\nclass DemoBaseCase: XCTestCase {\n    let model = BaseModel()\n}\n",
+        )
+        report = self.fixture.report("DemoApp/Models/BaseModel.swift")
+        self.assertEqual(report["bundles"], {"DemoAppTests": ["DemoBaseCase", "DerivedTests"]})
 
 
 class SwiftTestingSelectionTests(SelectorFixtureCase):
     def setUp(self) -> None:
         super().setUp()
-        self.fixture.write("DemoApp/Models/SwiftTestingModels.swift", """
+        self.fixture.write(
+            "DemoApp/Models/SwiftTestingModels.swift",
+            """
 struct AlphaModel {}
 struct BetaModel {}
 actor GammaService {}
 enum DeltaState {}
 struct FreeFuncModel {}
 struct ExtendedSuiteModel {}
-""")
+struct RawIdModel {}
+""",
+        )
         self.fixture.write(
             "DemoAppTests/SwiftTestingSuites.swift",
             """import Testing
@@ -256,6 +574,11 @@ enum DeltaEnumTests {
 func checksFreeModel() async throws {
     _ = FreeFuncModel()
 }
+
+@Test
+func `returns 42 on raw id`() {
+    _ = RawIdModel()
+}
 """,
         )
         self.fixture.write(
@@ -271,7 +594,7 @@ extension AlphaSuiteTests {
         )
         self.fixture.commit("add swift testing suites")
 
-    def test_explicit_suite_struct_and_actor_selected_without_non_test_helpers(self) -> None:
+    def test_explicit_suite_struct_actor_enum_free_and_raw_identifier_selected(self) -> None:
         report = self.fixture.report("DemoApp/Models/SwiftTestingModels.swift")
         self.assertEqual(report["decision"], "selected")
         selected = report["bundles"]["DemoAppTests"]
@@ -280,6 +603,7 @@ extension AlphaSuiteTests {
         self.assertIn("ImplicitBetaTests", selected)
         self.assertIn("DeltaEnumTests", selected)
         self.assertIn("checksFreeModel", selected)
+        self.assertIn("returns 42 on raw id", selected)
         self.assertNotIn("NonTestHelper", selected)
         self.assertNotIn("PlainHelperStruct", selected)
 
@@ -287,9 +611,9 @@ extension AlphaSuiteTests {
         report = self.fixture.report("DemoAppTests/ImplicitStructTests.swift")
         self.assertEqual(report["bundles"], {"DemoAppTests": ["ImplicitBetaTests"]})
 
-    def test_changed_free_test_file_selects_function(self) -> None:
+    def test_changed_free_test_file_selects_functions(self) -> None:
         report = self.fixture.report("DemoAppTests/FreeFunctionTests.swift")
-        self.assertEqual(report["bundles"], {"DemoAppTests": ["checksFreeModel"]})
+        self.assertEqual(report["bundles"], {"DemoAppTests": ["checksFreeModel", "returns 42 on raw id"]})
 
     def test_deleted_swift_testing_suite_is_retired_or_followed_on_move(self) -> None:
         (self.fixture.root / "DemoAppTests/EnumSuiteTests.swift").unlink()
@@ -313,25 +637,22 @@ extension AlphaSuiteTests {
 
 class GitDiffCliTests(SelectorFixtureCase):
     def test_git_diff_discovers_modified_untracked_and_enables_base_automatically(self) -> None:
-        # Comment-only edit on Thing.swift should be elided automatically by --git-diff HEAD
         original = (self.fixture.root / "DemoApp/Models/Thing.swift").read_text(encoding="utf-8")
         self.fixture.write("DemoApp/Models/Thing.swift", "// comment only\n" + original)
         elided = self.fixture.run_cli("--git-diff", "HEAD")
         self.assertEqual(elided.returncode, 0, elided.stderr)
         self.assertEqual(json.loads(elided.stdout)["decision"], "none")
 
-        # --no-base disables automatic --base so the comment edit propagates
         no_base = self.fixture.run_cli("--git-diff", "HEAD", "--no-base")
         self.assertEqual(no_base.returncode, 0, no_base.stderr)
         self.assertEqual(json.loads(no_base.stdout)["bundles"], {"DemoAppTests": ["ThingTests"]})
 
-        # Untracked new test file is discovered automatically
         self.fixture.write("DemoAppTests/BrandNewTests.swift", xctest("BrandNewTests", "_ = 1"))
         with_new = self.fixture.run_cli("--git-diff", "HEAD")
         self.assertEqual(with_new.returncode, 0, with_new.stderr)
         self.assertEqual(json.loads(with_new.stdout)["bundles"], {"DemoAppTests": ["BrandNewTests"]})
 
-    def test_git_diff_commit_range_and_triple_dot_merge_base(self) -> None:
+    def test_git_diff_range_binds_revision_to_target_and_rejects_conflicting_rev(self) -> None:
         base = self.fixture.git("rev-parse", "HEAD")
         self.fixture.git("checkout", "-q", "-b", "feature")
         self.fixture.write("DemoApp/Models/Thing.swift", "struct Thing { let value = 2 }\n")
@@ -342,7 +663,11 @@ class GitDiffCliTests(SelectorFixtureCase):
         self.fixture.write("DemoMac/MacThing.swift", "struct MacThing { let value = 9 }\n")
         self.fixture.commit("advance main")
 
+        # Return to feature and dirty the working tree by deleting ThingTests.swift:
+        # --git-diff BASE..HEAD must inspect tree AT HEAD (so ThingTests is still selected!)
         self.fixture.git("checkout", "-q", "feature")
+        (self.fixture.root / "DemoAppTests/ThingTests.swift").unlink()
+
         double_dot = self.fixture.run_cli("--git-diff", f"{base}..{head}")
         self.assertEqual(double_dot.returncode, 0, double_dot.stderr)
         self.assertEqual(json.loads(double_dot.stdout)["bundles"], {"DemoAppTests": ["ThingTests"]})
@@ -351,12 +676,19 @@ class GitDiffCliTests(SelectorFixtureCase):
         self.assertEqual(triple_dot.returncode, 0, triple_dot.stderr)
         self.assertEqual(json.loads(triple_dot.stdout)["bundles"], {"DemoAppTests": ["ThingTests"]})
 
-    def test_git_diff_tracks_renames_as_delete_plus_add(self) -> None:
+        conflict = self.fixture.run_cli("--git-diff", f"{base}..{head}", "--rev", base)
+        self.assertEqual(conflict.returncode, 70)
+        self.assertIn("conflicting --rev", conflict.stderr)
+
+    def test_git_diff_tracks_renames_and_changed_paths_normalizes_dot_slash(self) -> None:
         self.fixture.git("mv", "DemoAppTests/OldTests.swift", "DemoAppTests/RenamedOldTests.swift")
         result = self.fixture.run_cli("--git-diff", "HEAD")
         self.assertEqual(result.returncode, 0, result.stderr)
         data = json.loads(result.stdout)
         self.assertEqual(data["bundles"], {"DemoAppTests": ["MovedTests", "OldFixtureUserTests", "OldTests"]})
+
+        normalized = self.fixture.report("./DemoApp//Models/Thing.swift")
+        self.assertEqual(normalized["bundles"], {"DemoAppTests": ["ThingTests"]})
 
 
 class ConfigFileTests(SelectorFixtureCase):
@@ -373,7 +705,6 @@ class ConfigFileTests(SelectorFixtureCase):
             ),
             encoding="utf-8",
         )
-        # With max_helper_depth=3, ChainRoot now reaches DeepChainTests too (2 classes > max_selected_classes=1 -> full!)
         report = self.fixture.report(
             "DemoApp/Models/ChainRoot.swift",
             extra=("--config", str(cfg)),
@@ -382,7 +713,6 @@ class ConfigFileTests(SelectorFixtureCase):
         self.assertIn("2 selected classes exceed max_selected_classes=1", report["unmapped"][0]["reason"])
         self.assertTrue((self.fixture.root / ".custom-cache/facts.json").exists())
 
-        # File under custom non_target_roots is ignored even if named Info.plist
         self.fixture.write("IgnoredDocs/Info.plist", "<plist/>")
         ignored = self.fixture.report("IgnoredDocs/Info.plist", extra=("--config", str(cfg)))
         self.assertEqual(ignored["decision"], "none")
@@ -399,7 +729,6 @@ cache_dir = ".toml-cache"
 """,
             encoding="utf-8",
         )
-        # FlowUITests + LaunchUITests = 2 > max_selected_ui_classes=1 -> whole_ui_bundle
         report = self.fixture.report(
             "DemoAppUITests/FlowUITests.swift",
             "DemoAppUITests/LaunchUITests.swift",
@@ -439,12 +768,38 @@ enum OuterNamespace {
         self.assertEqual(facts["u"], ["OuterNamespace"])
         self.assertIn("OuterNamespace", facts["t"])
 
-    def test_comment_only_change_preserves_multiline_string_and_raw_interpolation(self) -> None:
-        old = 'let s = #"hello \\#(x) // keep"# // drop\n'
-        new = 'let s = #"hello \\#(x) // keep"#\n'
+    def test_macro_conditional_braces_regex_literals_and_raw_identifiers(self) -> None:
+        source = """
+public macro CustomLog() = #externalMacro(module: "M", type: "T")
+
+#if os(iOS)
+struct PlatformView: UIView {
+#elseif os(macOS)
+struct PlatformView: NSView {
+#else
+struct PlatformView: AnyView {
+#endif
+    let pattern = /foo"bar{baz/
+    let extended = #/a /* not comment */ { b/#
+    let division = 10 / 2 / 5
+}
+
+struct AfterConditionalAndRegex {}
+
+@Test func `returns 42`() {}
+"""
+        facts = extract_facts(source, test_role=True)
+        self.assertIn("CustomLog", facts["n"])
+        self.assertIn("PlatformView", facts["n"])
+        self.assertIn("AfterConditionalAndRegex", facts["n"])
+        self.assertIn("returns 42", facts["u"])
+
+    def test_comment_only_change_preserves_multiline_string_raw_interpolation_and_regex(self) -> None:
+        old = 'let s = #"hello \\#(x) // keep"# // drop\nlet r = /foo"bar/ // drop\nlet e = #/a /* keep */ b/#\n'
+        new = 'let s = #"hello \\#(x) // keep"#\nlet r = /foo"bar/\nlet e = #/a /* keep */ b/#\n'
         self.assertTrue(is_comment_only_change(old, new))
-        changed = 'let s = #"hello \\#(x) // changed"#\n'
-        self.assertFalse(is_comment_only_change(old, changed))
+        self.assertFalse(is_comment_only_change(old, new.replace('/foo"bar/', '/foo"baz/')))
+        self.assertFalse(is_comment_only_change(old, new.replace("/* keep */", "/* diff */")))
 
 
 if __name__ == "__main__":

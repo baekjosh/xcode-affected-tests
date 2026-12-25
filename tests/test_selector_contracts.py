@@ -5,9 +5,13 @@ a root Package.swift, and Swift source/test fixtures, then exercises the real CL
 """
 from __future__ import annotations
 
+import atexit
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +24,7 @@ COMMAND_TIMEOUT_SECONDS = 120
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from xcode_affected_tests import cli as cli_module  # noqa: E402
 from xcode_affected_tests.config import (  # noqa: E402
     DEFAULT_MAX_CACHE_ENTRIES,
     DEFAULT_MAX_SELECTED_CLASSES,
@@ -248,7 +253,30 @@ def clean_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in REPOSITORY_LOCATING_VARIABLES}
     existing_pythonpath = env.get("PYTHONPATH")
     env["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(SRC_DIR)
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
+
+
+_TEMPLATE_DIR: Path | None = None
+
+
+def _get_template_repo() -> Path:
+    global _TEMPLATE_DIR
+    if _TEMPLATE_DIR is None:
+        base = Path(tempfile.mkdtemp(prefix="xat-fixture-template-")).resolve()
+        atexit.register(shutil.rmtree, base, True)
+        for relative, content in FILES.items():
+            path = base / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        env = {**clean_env(), **GIT_ENVIRONMENT}
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=base, check=True, env=env, timeout=COMMAND_TIMEOUT_SECONDS)
+        subprocess.run(["git", "config", "core.excludesFile", "/dev/null"], cwd=base, check=True, env=env, timeout=COMMAND_TIMEOUT_SECONDS)
+        subprocess.run(["git", "add", "."], cwd=base, check=True, env=env, timeout=COMMAND_TIMEOUT_SECONDS)
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "base"], cwd=base, check=True, env=env, timeout=COMMAND_TIMEOUT_SECONDS)
+        _TEMPLATE_DIR = base
+    return _TEMPLATE_DIR
 
 
 class RepoFixture:
@@ -256,11 +284,14 @@ class RepoFixture:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name).resolve()
         self.cache_dir = self.root / ".cache"
-        for relative, content in (FILES if files is None else files).items():
-            self.write(relative, content)
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "core.excludesFile", "/dev/null")
-        self.commit("base")
+        if files is None:
+            shutil.copytree(_get_template_repo(), self.root, dirs_exist_ok=True)
+        else:
+            for relative, content in files.items():
+                self.write(relative, content)
+            self.git("init", "-q", "-b", "main")
+            self.git("config", "core.excludesFile", "/dev/null")
+            self.commit("base")
 
     def write(self, relative: str, content: str) -> None:
         path = self.root / relative
@@ -311,10 +342,18 @@ class RepoFixture:
         return self.run_cli("--changed-paths", str(changed), *extra, use_fixture_cache=use_fixture_cache)
 
     def report(self, *paths: str, extra: tuple[str, ...] = ()) -> dict:
-        result = self.select(*paths, extra=extra)
-        if result.returncode != 0:
-            raise AssertionError(result.stderr)
-        return json.loads(result.stdout)
+        changed = self.root / ".changed"
+        changed.write_text("".join(f"{path}\n" for path in paths), encoding="utf-8")
+        argv = ["--root", str(self.root)]
+        if "--cache-dir" not in extra and "--no-cache" not in extra and "--config" not in extra:
+            argv.extend(["--cache-dir", str(self.cache_dir)])
+        argv.extend(["--changed-paths", str(changed), *extra])
+        stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            rc = cli_module.main(argv)
+        if rc != 0:
+            raise AssertionError(stderr_buf.getvalue())
+        return json.loads(stdout_buf.getvalue())
 
     def close(self) -> None:
         self.temporary.cleanup()
@@ -690,10 +729,7 @@ class BasedSelectorCase(SelectorFixtureCase):
         self.fixture.commit("base files")
         for relative, content in edits.items():
             self.fixture.write(relative, content)
-        result = self.fixture.select(*(paths or tuple(edits)), extra=("--base", "HEAD"))
-        if result.returncode != 0:
-            raise AssertionError(result.stderr)
-        return json.loads(result.stdout)
+        return self.fixture.report(*(paths or tuple(edits)), extra=("--base", "HEAD"))
 
 
 SUBJECT = "DemoApp/Models/Subject.swift"
@@ -828,6 +864,7 @@ LOCALIZED = {
 }
 
 
+@unittest.skipUnless(shutil.which("plutil"), "localization table diffing requires macOS plutil")
 class LocalizationKeyTests(BasedSelectorCase):
     def keyed(self, table: str) -> dict:
         return self.based(LOCALIZED, {TABLE: table})
@@ -965,6 +1002,32 @@ class CacheAndOutputTests(SelectorFixtureCase):
                 "DemoApp/Models/Lonely.swift\tnot-in-outgoing-diff",
             ],
         )
+
+    def test_compile_errors_missing_log_fails_closed(self) -> None:
+        result = self.fixture.select(
+            "DemoApp/Models/Thing.swift",
+            extra=("--compile-errors", str(self.fixture.root / "missing.log")),
+        )
+        self.assertEqual(result.returncode, 70)
+        self.assertIn("cannot read --compile-errors log", result.stderr)
+
+    def test_cache_skips_rewrite_when_clean_and_warns_on_unwritable_dir(self) -> None:
+        self.fixture.report("DemoApp/Models/Thing.swift")
+        cache = self.fixture.cache_dir / "facts.json"
+        first_mtime = cache.stat().st_mtime_ns
+        self.fixture.report("DemoApp/Models/Thing.swift")
+        self.assertEqual(cache.stat().st_mtime_ns, first_mtime)
+
+        blocker = self.fixture.root / "not_a_dir"
+        blocker.write_text("file", encoding="utf-8")
+        result = self.fixture.select(
+            "DemoApp/Models/Thing.swift",
+            extra=("--cache-dir", str(blocker)),
+            use_fixture_cache=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["bundles"], {"DemoAppTests": ["ThingTests"]})
+        self.assertIn("warning: could not write cache", result.stderr)
 
     def test_missing_explicit_project_fails_closed(self) -> None:
         result = self.fixture.select(

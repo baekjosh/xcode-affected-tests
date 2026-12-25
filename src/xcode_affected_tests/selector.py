@@ -1,6 +1,7 @@
 """Core class-level affected-test selection engine for Xcode and SwiftPM."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -12,13 +13,14 @@ from typing import Iterable
 from .cache import FactsCache
 from .config import SelectorConfig
 from .errors import LocalizationTableUnreadable, SelectorError
-from .git_tree import Tree, cat_blob_bytes, cat_blobs, resolve_commit, run_git, split_z
-from .package_manifest import PackageTarget, parse_package
+from .git_tree import Tree, cat_blob_bytes, cat_blobs, is_ignored_path, resolve_commit, run_git, split_z
+from .package_manifest import PackageTarget, parse_local_package_paths, parse_package
 from .project_model import PLUTIL_TIMEOUT_SECONDS, ProjectModel
 from .swift_lexer import extract_facts, is_comment_only_change
 
 SCHEMA_VERSION = 1
 MAX_INHERITANCE_DEPTH = 32
+MAX_LOCAL_PACKAGES = 256
 MAX_COMPILE_ERROR_FILES = 200
 MAX_SCANNED_LOG_FILES = 16
 
@@ -131,6 +133,7 @@ class Index:
         bases: Iterable[str] = (),
         config: SelectorConfig | None = None,
         use_cache: bool = True,
+        load_facts: bool = True,
     ):
         self.root = root
         self.config = config or SelectorConfig()
@@ -159,23 +162,39 @@ class Index:
                 "no .xcodeproj/project.pbxproj or Package.swift found; target membership is unknown"
             )
 
-        local_package_roots = set(self.project.local_packages) if self.project else set()
+        initial_local_roots: set[str] = set()
+        if self.project:
+            initial_local_roots.update(self.project.local_packages)
+        if manifest_text is not None:
+            initial_local_roots.update(parse_local_package_paths(manifest_text, ""))
+        manifest_basename = posixpath.basename(self.config.package_manifest)
         for path in self.tree.swift:
             if (
                 path.startswith("Packages/")
-                and path.endswith("/" + self.config.package_manifest)
-                and len(path.split("/")) == 3
+                and posixpath.basename(path) == manifest_basename
+                and not path.startswith(self.config.non_target_roots)
+                and not is_ignored_path(path)
             ):
-                local_package_roots.add(posixpath.dirname(path))
+                initial_local_roots.add(posixpath.dirname(path))
 
         self.local_package_manifests: set[str] = set()
         self.local_packages: list[PackageTarget] = []
-        for package_root in sorted(local_package_roots):
-            manifest_path = posixpath.join(package_root, self.config.package_manifest)
+        visited_roots: set[str] = set()
+        queue: deque[str] = deque(sorted(initial_local_roots))
+        while queue and len(visited_roots) < MAX_LOCAL_PACKAGES:
+            package_root = queue.popleft()
+            if package_root in visited_roots or package_root in ("", "."):
+                continue
+            visited_roots.add(package_root)
+            manifest_path = posixpath.join(package_root, manifest_basename)
             local_manifest = self.tree.read_file(manifest_path)
-            if local_manifest is not None:
-                self.local_package_manifests.add(manifest_path)
-                self.local_packages.extend(parse_package(local_manifest, package_root))
+            if local_manifest is None:
+                continue
+            self.local_package_manifests.add(manifest_path)
+            self.local_packages.extend(parse_package(local_manifest, package_root))
+            for child_root in parse_local_package_paths(local_manifest, package_root):
+                if child_root not in visited_roots:
+                    queue.append(child_root)
 
         if self.config.cache_dir:
             raw_cache = Path(self.config.cache_dir).expanduser()
@@ -185,23 +204,49 @@ class Index:
         self.cache = FactsCache(
             root=root,
             cache_dir=cache_dir,
-            enabled=use_cache,
+            enabled=use_cache and load_facts,
             max_entries=self.config.max_cache_entries,
         )
+        if not load_facts:
+            self.facts: dict[str, dict] = {}
+            self.production: set[str] = set()
+            self.production_declared: set[str] = set()
+            self.ui_files: set[str] = set()
+            self.xctest_class_names: set[str] = set()
+            self.swift_testing_suite_names: set[str] = set()
+            self.has_test_subclasses: set[str] = set()
+            self.gated = TestGraph()
+            self.ui = TestGraph()
+            self.literal_files: dict[str, set[str]] = {}
+            self.all_ui_literal_files: dict[str, set[str]] = {}
+            self.ui_literal_files: dict[str, set[str]] = {}
+            self.distinctive_ui_literals: set[str] = set()
+            return
+
         items = [(path, blob, self.is_test_file(path)) for path, blob in sorted(self.tree.swift.items())]
         self.facts = self.cache.facts_for(self.tree, items)
         self.cache.save()
 
-        self.production = {path for path, _, test_role in items if not test_role and self.is_production(path)}
+        self.production = {path for path in self.tree.swift if self.is_production(path)}
         self.production_declared = {name for path in self.production for name in self.facts[path]["n"]}
         self.ui_files = {path for path in self.tree.swift if self.is_ui_test(path)}
-        test_paths = [path for path, _, test_role in items if test_role and path not in self.ui_files]
+        test_paths = [path for path in sorted(self.tree.swift) if self.is_gated_test(path)]
 
         supers: dict[str, set[str]] = {}
-        for path in test_paths + sorted(self.ui_files):
+        swift_testing_suites: set[str] = set()
+        for path in sorted(set(test_paths) | self.ui_files):
             for name, parents in self.facts[path]["c"]:
                 supers.setdefault(name, set()).update(parents)
+            swift_testing_suites.update(self.facts[path].get("u", ()))
         self.xctest_class_names = {name for name in supers if self._reaches_xctest(name, supers)}
+        self.swift_testing_suite_names = swift_testing_suites
+        self.has_test_subclasses = {
+            parent
+            for child, parents in supers.items()
+            if child in self.xctest_class_names
+            for parent in parents
+            if parent in self.xctest_class_names
+        }
 
         self.gated = self._build_test_graph(test_paths)
         self.ui = self._build_test_graph(sorted(self.ui_files))
@@ -276,12 +321,22 @@ class Index:
     def all_root_spm_test_targets(self) -> list[str]:
         return sorted(target.name for target in self.package if target.is_test)
 
-    def bundle_platform(self, bundle: str) -> str:
+    def all_local_spm_test_targets(self) -> dict[str, list[str]]:
+        grouped: dict[str, set[str]] = {}
+        for target in self.local_packages:
+            if target.is_test and target.package_root:
+                grouped.setdefault(target.package_root, set()).add(target.name)
+        return {pkg_root: sorted(names) for pkg_root, names in sorted(grouped.items())}
+
+    def bundle_platform_set(self, bundle: str) -> frozenset[str]:
         if bundle.startswith("package:"):
-            return "spm"
+            return frozenset({"spm"})
         if self.project:
-            return self.project.target_platforms.get(bundle, "unknown")
-        return "unknown"
+            return self.project.target_platforms.get(bundle, frozenset({"unknown"}))
+        return frozenset({"unknown"})
+
+    def bundle_platform_label(self, bundle: str) -> str:
+        return ",".join(sorted(self.bundle_platform_set(bundle)))
 
     def _build_test_graph(self, paths: list[str]) -> TestGraph:
         graph = TestGraph()
@@ -374,7 +429,12 @@ class Index:
     def describe_test_file(self, path: str, facts: dict) -> TestFile:
         xctest_classes = {name for name, _ in facts["c"] if name in self.xctest_class_names}
         swift_testing = set(facts.get("u", ()))
-        classes = sorted(xctest_classes | swift_testing)
+        extended_tests = {
+            base
+            for base, _ in facts["x"]
+            if base in self.xctest_class_names or base in self.swift_testing_suite_names
+        }
+        classes = sorted(xctest_classes | swift_testing | extended_tests)
         passes_on = set(facts["n"])
         for _, members in facts["x"]:
             passes_on.update(members)
@@ -389,25 +449,26 @@ class Index:
                 seeds.update(members)
         return seeds
 
-    def selectors_for(self, path: str, class_name: str) -> list[tuple[str, str, str]]:
-        """Return list of `(domain, bundle_key, selector)` for a test file + class/suite name.
+    def selectors_for(self, path: str, class_name: str) -> list[tuple[str, str, str, str]]:
+        """Return list of `(domain, bundle_key, selector, package_root)` for a test file + class/suite name.
 
         `domain` is one of `"unit"`, `"ui"`, `"spm"`, or `"local-spm"`.
         """
-        found: list[tuple[str, str, str]] = []
+        found: list[tuple[str, str, str, str]] = []
         for bundle in sorted(self.unit_test_targets(path)):
-            found.append(("unit", bundle, f"{bundle}/{class_name}"))
+            found.append(("unit", bundle, f"{bundle}/{class_name}", ""))
         for bundle in sorted(self.ui_test_targets(path)):
-            found.append(("ui", bundle, f"{bundle}/{class_name}"))
+            found.append(("ui", bundle, f"{bundle}/{class_name}", ""))
         for pkg_target in self.package_test_targets_for(path):
             if not pkg_target.package_root:
-                found.append(("spm", f"package:{pkg_target.name}", f"{pkg_target.name}.{class_name}"))
+                found.append(("spm", f"package:{pkg_target.name}", f"{pkg_target.name}.{class_name}", ""))
             else:
                 found.append(
                     (
                         "local-spm",
                         f"package:{pkg_target.package_root}:{pkg_target.name}",
                         f"{pkg_target.name}.{class_name}",
+                        pkg_target.package_root,
                     )
                 )
         return found
@@ -441,10 +502,13 @@ class Selection:
     unit_selectors: set[str] = field(default_factory=set)
     ui_selectors: set[str] = field(default_factory=set)
     spm_selectors: set[str] = field(default_factory=set)
+    local_spm_selectors: dict[str, set[str]] = field(default_factory=dict)
     bundles: dict[str, set[str]] = field(default_factory=dict)
     reached_files: dict[str, str] = field(default_factory=dict)
+    reached_file_bundles: dict[str, set[str]] = field(default_factory=dict)
     retired_classes: set[str] = field(default_factory=set)
     whole_ui_bundle: str | None = None
+    exceeded_class_ceiling: bool = False
 
 
 @dataclass
@@ -480,20 +544,26 @@ def select(index: Index, changed: list[str]) -> Selection:
     ):
         former_literals.setdefault(path, set()).update(facts["s"])
 
-    def seed_swift(path: str, facts: dict, origin: str) -> None:
-        if index.is_test_file(path):
-            reach = ui_reach if index.is_ui_test(path) else gated_reach
-            for name, parents in facts["c"]:
-                if name in index.xctest_class_names or XCTEST_BASE in parents:
-                    reach.wanted_classes.setdefault(name, set()).add(origin)
-            for suite_name in facts.get("u", ()):
-                reach.wanted_classes.setdefault(suite_name, set()).add(origin)
-            names = set(index.describe_test_file(path, facts).passes_on)
-        else:
-            reach = gated_reach
-            names = index.seeds_of_production(facts)
-        for name in names:
+    def seed_test_domain(path: str, facts: dict, origin: str, reach: _Reach) -> None:
+        for name, parents in facts["c"]:
+            if name in index.xctest_class_names or XCTEST_BASE in parents:
+                reach.wanted_classes.setdefault(name, set()).add(origin)
+        for suite_name in facts.get("u", ()):
+            reach.wanted_classes.setdefault(suite_name, set()).add(origin)
+        for base, _ in facts["x"]:
+            if base in index.xctest_class_names or base in index.swift_testing_suite_names:
+                reach.wanted_classes.setdefault(base, set()).add(origin)
+        for name in index.describe_test_file(path, facts).passes_on:
             reach.seeds.setdefault(name, set()).add(origin)
+
+    def seed_swift(path: str, facts: dict, origin: str) -> None:
+        if index.is_gated_test(path):
+            seed_test_domain(path, facts, origin, gated_reach)
+        if index.is_ui_test(path):
+            seed_test_domain(path, facts, origin, ui_reach)
+        if index.is_production(path):
+            for name in index.seeds_of_production(facts):
+                gated_reach.seeds.setdefault(name, set()).add(origin)
 
     for path in changed:
         keyed_table = (
@@ -564,13 +634,14 @@ def select(index: Index, changed: list[str]) -> Selection:
             continue
 
         is_test = index.is_test_file(path)
+        is_prod = index.is_production(path)
         if path in index.facts:
             facts = index.facts[path]
         else:
             content = index.tree.deleted_content(path)
             if content is None:
                 del candidates[path]
-                if is_test or index.is_production(path):
+                if is_test or is_prod:
                     selection.unmapped.append(
                         {"path": path, "reason": "deleted Swift file whose content git cannot recover"}
                     )
@@ -579,7 +650,7 @@ def select(index: Index, changed: list[str]) -> Selection:
                 continue
             facts = extract_facts(content, is_test)
 
-        if not (is_test or index.is_production(path)):
+        if not (is_test or is_prod):
             del candidates[path]
             selection.unreached.append({"path": path, "reason": "Swift outside every target"})
             continue
@@ -589,7 +660,7 @@ def select(index: Index, changed: list[str]) -> Selection:
             continue
 
         seed_swift(path, facts, path)
-        if not is_test:
+        if is_prod:
             for reader in index.ui_readers(
                 set(facts["s"]) | former_literals.get(path, set()),
                 distinctive_only=True,
@@ -609,14 +680,17 @@ def select(index: Index, changed: list[str]) -> Selection:
     def select_class(test_path: str, name: str, origins: set[str]) -> None:
         credited.update(origins)
         reached_by.setdefault(test_path, set()).update(origins)
-        for domain, bundle_key, selector in index.selectors_for(test_path, name):
+        for domain, bundle_key, selector, package_root in index.selectors_for(test_path, name):
             selection.bundles.setdefault(bundle_key, set()).add(name)
+            selection.reached_file_bundles.setdefault(test_path, set()).add(bundle_key)
             if domain == "unit":
                 selection.unit_selectors.add(selector)
             elif domain == "ui":
                 selection.ui_selectors.add(selector)
             elif domain == "spm":
                 selection.spm_selectors.add(selector)
+            elif domain == "local-spm":
+                selection.local_spm_selectors.setdefault(package_root, set()).add(selector)
 
     max_helper_depth = index.config.max_helper_depth
     for graph, reach in ((index.gated, gated_reach), (index.ui, ui_reach)):
@@ -646,6 +720,10 @@ def select(index: Index, changed: list[str]) -> Selection:
                 if described.classes:
                     for name in described.classes:
                         select_class(test_path, name, origins)
+                    if test_path not in visited and depth < max_helper_depth:
+                        for name in described.classes:
+                            if name in index.has_test_subclasses and name not in spent_names:
+                                next_frontier.setdefault(name, set()).update(origins)
                 elif test_path not in visited and depth < max_helper_depth:
                     for name in described.passes_on:
                         if name not in spent_names:
@@ -664,11 +742,8 @@ def select(index: Index, changed: list[str]) -> Selection:
     position = {path: order for order, path in enumerate(changed)}
     selection.unreached.sort(key=lambda item: position[item["path"]])
 
-    gated_count = len(selection.unit_selectors) + len(selection.spm_selectors) + sum(
-        len(classes)
-        for bundle, classes in selection.bundles.items()
-        if bundle.startswith("package:") and bundle.count(":") >= 2
-    )
+    local_spm_count = sum(len(sels) for sels in selection.local_spm_selectors.values())
+    gated_count = len(selection.unit_selectors) + len(selection.spm_selectors) + local_spm_count
     ui_count = len(selection.ui_selectors)
 
     if ui_count > index.config.max_selected_ui_classes and index.all_ui_bundles():
@@ -687,6 +762,7 @@ def select(index: Index, changed: list[str]) -> Selection:
             }
         )
         selection.decision = "full"
+        selection.exceeded_class_ceiling = True
     elif gated_count or ui_count:
         selection.decision = "selected"
     return selection
@@ -703,67 +779,166 @@ def report(
     def platform_allowed(bundle: str) -> bool:
         if platform_filter is None:
             return True
-        return index.bundle_platform(bundle) in platform_filter
+        return bool(index.bundle_platform_set(bundle) & platform_filter)
 
-    if selection.decision == "full":
-        unit_xcode = [bundle for bundle in index.all_unit_bundles() if platform_allowed(bundle)]
-        spm_filters = index.all_root_spm_test_targets()
-    else:
-        unit_xcode = [
-            sel for sel in sorted(selection.unit_selectors) if platform_allowed(sel.split("/", 1)[0])
-        ]
-        spm_filters = sorted(selection.spm_selectors)
+    spm_allowed = platform_filter is None or "spm" in platform_filter
+    allowed_unit_bundles = [bundle for bundle in index.all_unit_bundles() if platform_allowed(bundle)]
+    allowed_ui_bundles = [bundle for bundle in index.all_ui_bundles() if platform_allowed(bundle)]
+    allowed_root_spm = index.all_root_spm_test_targets() if spm_allowed else []
+    allowed_local_spm_all = index.all_local_spm_test_targets() if spm_allowed else {}
 
-    if selection.whole_ui_bundle:
-        ui_xcode = [bundle for bundle in index.all_ui_bundles() if platform_allowed(bundle)]
+    filtered_unit_selectors = [
+        sel for sel in sorted(selection.unit_selectors) if platform_allowed(sel.split("/", 1)[0])
+    ]
+    filtered_ui_selectors = [
+        sel for sel in sorted(selection.ui_selectors) if platform_allowed(sel.split("/", 1)[0])
+    ]
+    filtered_spm_selectors = sorted(selection.spm_selectors) if spm_allowed else []
+    filtered_local_spm = (
+        {pkg: sorted(sels) for pkg, sels in sorted(selection.local_spm_selectors.items())}
+        if spm_allowed
+        else {}
+    )
+
+    filtered_gated_count = (
+        len(filtered_unit_selectors)
+        + len(filtered_spm_selectors)
+        + sum(len(sels) for sels in filtered_local_spm.values())
+    )
+    filtered_ui_count = len(filtered_ui_selectors)
+
+    unmapped_out = list(selection.unmapped)
+    whole_ui_out = selection.whole_ui_bundle
+    if not allowed_ui_bundles:
+        whole_ui_out = None
+    elif (
+        platform_filter is not None
+        and whole_ui_out is not None
+        and whole_ui_out != UNKNOWN_UI_REACH
+    ):
+        if filtered_ui_count > index.config.max_selected_ui_classes:
+            whole_ui_out = (
+                f"{filtered_ui_count} selected UI classes exceed "
+                f"max_selected_ui_classes={index.config.max_selected_ui_classes}"
+            )
+        else:
+            whole_ui_out = None
+
+    if platform_filter is None:
+        decision = selection.decision
+    elif selection.decision == "full":
+        if selection.exceeded_class_ceiling:
+            if filtered_gated_count > index.config.max_selected_classes:
+                decision = "full"
+                unmapped_out = [
+                    {
+                        "path": "*",
+                        "reason": (
+                            f"{filtered_gated_count} selected classes exceed "
+                            f"max_selected_classes={index.config.max_selected_classes}"
+                        ),
+                    }
+                ]
+            elif filtered_gated_count > 0 or filtered_ui_count > 0:
+                decision = "selected"
+                unmapped_out = []
+            else:
+                decision = "none"
+                unmapped_out = []
+        else:
+            has_any_target = bool(
+                allowed_unit_bundles or allowed_ui_bundles or allowed_root_spm or allowed_local_spm_all
+            )
+            decision = "full" if has_any_target else "none"
+    elif selection.decision == "selected":
+        decision = "selected" if (filtered_gated_count > 0 or filtered_ui_count > 0) else "none"
     else:
-        ui_xcode = [
-            sel for sel in sorted(selection.ui_selectors) if platform_allowed(sel.split("/", 1)[0])
-        ]
+        decision = "none"
+
+    if decision == "full":
+        unit_xcode = allowed_unit_bundles
+        spm_filters = allowed_root_spm
+        local_spm_filters = allowed_local_spm_all
+    elif decision == "selected":
+        unit_xcode = filtered_unit_selectors
+        spm_filters = filtered_spm_selectors
+        local_spm_filters = filtered_local_spm
+    else:
+        unit_xcode = []
+        spm_filters = []
+        local_spm_filters = {}
+
+    if decision == "none":
+        ui_xcode = []
+        whole_ui_out = None
+    elif whole_ui_out:
+        ui_xcode = allowed_ui_bundles
+    else:
+        ui_xcode = filtered_ui_selectors
 
     xcodebuild_selectors = [*unit_xcode, *ui_xcode]
 
-    bundles_out = {bundle: sorted(classes) for bundle, classes in sorted(selection.bundles.items())}
+    bundles_out = {
+        bundle: sorted(classes)
+        for bundle, classes in sorted(selection.bundles.items())
+        if platform_allowed(bundle)
+    }
     all_named_bundles = set(bundles_out)
-    if selection.decision == "full":
-        all_named_bundles.update(index.all_unit_bundles())
-        all_named_bundles.update(f"package:{name}" for name in index.all_root_spm_test_targets())
-    if selection.whole_ui_bundle:
-        all_named_bundles.update(index.all_ui_bundles())
-    bundle_platforms = {bundle: index.bundle_platform(bundle) for bundle in sorted(all_named_bundles)}
+    if decision == "full":
+        all_named_bundles.update(allowed_unit_bundles)
+        all_named_bundles.update(f"package:{name}" for name in allowed_root_spm)
+        for pkg_root, target_names in allowed_local_spm_all.items():
+            for name in target_names:
+                all_named_bundles.add(f"package:{pkg_root}:{name}")
+    if whole_ui_out:
+        all_named_bundles.update(allowed_ui_bundles)
+    bundle_platforms = {
+        bundle: index.bundle_platform_label(bundle) for bundle in sorted(all_named_bundles)
+    }
 
-    gated_count = len(selection.unit_selectors) + len(selection.spm_selectors) + sum(
-        len(classes)
-        for bundle, classes in selection.bundles.items()
-        if bundle.startswith("package:") and bundle.count(":") >= 2
-    )
+    if platform_filter is None:
+        reached_files_out = dict(sorted(selection.reached_files.items()))
+    else:
+        reached_files_out = {
+            path: origin
+            for path, origin in sorted(selection.reached_files.items())
+            if any(platform_allowed(bundle) for bundle in selection.reached_file_bundles.get(path, ()))
+        }
 
     return {
         "schema": SCHEMA_VERSION,
-        "decision": selection.decision,
+        "decision": decision,
         "changed_paths": len(changed),
-        "selected_class_count": gated_count,
+        "selected_class_count": filtered_gated_count,
         "max_selected_classes": index.config.max_selected_classes,
-        "selected_ui_class_count": len(selection.ui_selectors),
+        "selected_ui_class_count": filtered_ui_count,
         "max_selected_ui_classes": index.config.max_selected_ui_classes,
-        "whole_ui_bundle": selection.whole_ui_bundle,
+        "whole_ui_bundle": whole_ui_out,
         "bundles": bundles_out,
         "bundle_platforms": bundle_platforms,
         "xcodebuild_selectors": xcodebuild_selectors,
         "spm_filters": spm_filters,
-        "unmapped": selection.unmapped,
+        "local_spm_filters": local_spm_filters,
+        "unmapped": unmapped_out,
         "unreached": selection.unreached,
         "retired_classes": sorted(selection.retired_classes),
-        "reached_files": dict(sorted(selection.reached_files.items())),
+        "reached_files": reached_files_out,
     }
 
 
 def compile_error_files(log: Path, root: Path, changed: set[str]) -> list[tuple[str, bool]]:
-    texts = [log.read_text(encoding="utf-8", errors="replace")]
-    for raw in list(dict.fromkeys(RAW_LOG_PATH.findall(texts[0])))[:MAX_SCANNED_LOG_FILES]:
+    try:
+        primary_text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        raise SelectorError(f"cannot read --compile-errors log {log}: {error}") from error
+    texts = [primary_text]
+    for raw in list(dict.fromkeys(RAW_LOG_PATH.findall(primary_text)))[:MAX_SCANNED_LOG_FILES]:
         candidate = Path(raw)
         if candidate.is_file():
-            texts.append(candidate.read_text(encoding="utf-8", errors="replace"))
+            try:
+                texts.append(candidate.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
     resolved_root = root.resolve()
     files: list[str] = []
     for text in texts:

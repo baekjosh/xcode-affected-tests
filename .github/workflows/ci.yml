@@ -5,8 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  macos:
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -21,7 +24,23 @@ jobs:
         env:
           PYTHONPATH: src
         run: python3 -m unittest discover -s tests -v
-      - name: Verify CLI entrypoint
+      - name: Build and install wheel
+        run: |
+          python3 -m pip install .
+          xcode-affected-tests --version
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run pure-SwiftPM, lexer, and cross-platform tests
         env:
           PYTHONPATH: src
-        run: python3 -m xcode_affected_tests --version
+        run: python3 -m unittest discover -s tests -v
+      - name: Build and install wheel
+        run: |
+          python3 -m pip install .
+          xcode-affected-tests --version
